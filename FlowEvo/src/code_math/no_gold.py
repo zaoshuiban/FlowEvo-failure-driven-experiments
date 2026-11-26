@@ -34,8 +34,19 @@ class NoGoldPolicy:
     input_upper: int = 32768
     operators_enabled: bool = False
     delivery_profile: str = "legacy"
+    mode: str = 'legacy'
+    actor_requests: int = 3
+    tool_calls: int = 2
 
     def __post_init__(self):
+        if self.mode not in {'legacy','actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'}:raise ValueError('unknown Actor mode')
+        if type(self.actor_requests) is not int or not 1<=self.actor_requests<=8 or type(self.tool_calls) is not int or not 0<=self.tool_calls<self.actor_requests:
+            raise ValueError('bounded Actor requests and reserved final slot required')
+        if self.mode in {'actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'} and self.operators_enabled:raise ValueError('legacy automatic routing unavailable in Actor mode')
+        if self.mode in {'actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'} and (self.actor_requests!=4 or self.tool_calls!=2 or self.reflection_calls!=0):
+            raise ValueError('diagnostic requires four fixed requests, two tool slots and no extra reflection')
+        if self.mode=='actor_tools_diagnostic_v2' and (self.input_upper!=32768 or self.output_tokens!=4096 or self.temperature!=0):
+            raise ValueError('bounded replay requires its checked 32768/4096 token limits and temperature zero')
         if self.delivery_profile not in ('legacy','concise-v1'):raise ValueError('unknown frozen delivery profile')
         if type(self.reflection_calls) is not int or not 0 <= self.reflection_calls <= 1:
             raise ValueError('freeze zero or one unconditional self-review')
@@ -48,7 +59,19 @@ REVIEW_SYSTEM = 'Review your own mathematical solution. No external correctness 
 CONCISE_SOLVER_SYSTEM = 'Solve the mathematical problem carefully. Keep the explanation concise. Do not print exhaustive intermediate enumerations or unfinished scratch work. Reserve space for a complete final answer. End with a separate line: The answer is <value>. Do not include literal angle brackets.'
 CONCISE_REVIEW_SYSTEM = 'Review your previous unverified solution without external correctness feedback. Keep the explanation concise and avoid exhaustive intermediate enumeration. Give a complete final answer within the output budget. End with a separate line: The answer is <value>. Do not include literal angle brackets.'
 
-def solver_messages(task, previous=None, *, profile='legacy'):
+def solver_messages(task, previous=None, *, profile='legacy', catalog=None, transcript=None, remaining_requests=None):
+    if profile=='actor_tools_diagnostic_v2':
+        from failure_evo.math_bounded_protocol import actor_messages
+        return actor_messages(task,catalog or [],transcript or [],remaining_requests=remaining_requests)
+    if profile=='actor_tools_diagnostic_v1':
+        from failure_evo.math_diagnostic_protocol import actor_messages
+        return actor_messages(task,catalog or [],transcript or [],remaining_requests=remaining_requests)
+    if profile=='actor_tools_v2':
+        from failure_evo.math_scalar_protocol import actor_messages
+        return actor_messages(task,catalog or [],transcript or [],remaining_requests=remaining_requests)
+    if profile=='actor_tools_v1':
+        from failure_evo.math_actor_tools import actor_messages
+        return actor_messages(task,catalog or [],transcript or [],remaining_requests=remaining_requests)
     if not isinstance(task,PublicMathTask):raise TypeError('public projection required')
     # No task ID, role, seed, family, reference solution, grade or gold in content.
     content='Problem:\n'+task.problem
@@ -58,13 +81,21 @@ def solver_messages(task, previous=None, *, profile='legacy'):
     return [dict(role='system',content=system),dict(role='user',content=content)]
 
 class NoGoldMathController:
-    def __init__(self, client, journal, *, policy=NoGoldPolicy(), library=None):
-        self.client=client;self.events=EvidenceStore(journal);self.policy=policy;self.library=library
+    def __init__(self, client, journal, *, policy=NoGoldPolicy(), library=None, tools=None):
+        self.client=client;self.events=EvidenceStore(journal);self.policy=policy;self.library=library;self.tools=tools
+        if tools is not None and policy.mode not in {'actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'}:raise ValueError('Actor tools require explicit mode')
 
     def solve(self, task, *, episode_id, sequence, resume=False):
         if not isinstance(task,PublicMathTask):raise TypeError('public task required')
         old=[r for r in self.events.records() if r['payload'].get('episode_id')==episode_id]
-        start=dict(episode_id=episode_id,task_id=task.task_id,problem_sha256=fingerprint(task.problem),sequence=sequence,protocol=VERSION,policy=asdict(self.policy),gold_exposed=False)
+        policy_identity=asdict(self.policy)
+        if self.policy.mode=='legacy':
+            for key in ('mode','actor_requests','tool_calls'):policy_identity.pop(key)
+        start=dict(episode_id=episode_id,task_id=task.task_id,problem_sha256=fingerprint(task.problem),sequence=sequence,protocol=VERSION,policy=policy_identity,gold_exposed=False)
+        if self.policy.mode in {'actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'}:
+            start['tools_sha256']=fingerprint(dict(catalog=self.tools.catalog if self.tools else [],
+                permission=self.tools.permission if self.tools else None,
+                worker=self.tools.backend.manifest() if self.tools else None))
         if old:
             if not resume or not getattr(self.client,'durable_replay',False):
                 raise RuntimeError('consumed episode; interruption requires audit, never resend')
@@ -78,6 +109,17 @@ class NoGoldMathController:
             if resume:start['recovery']='durable-client-v1'
             self.events.append('MATH_TASK_STARTED',start,time.time())
         started=time.monotonic();op_rows=[];responses=[];output=None
+        if self.policy.mode in {'actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'}:
+            from failure_evo.math_actor_tools import solve_actor_tools
+            result=solve_actor_tools(self,task,episode_id)
+            result.update(episode_id=episode_id,task_id=task.task_id,sequence=sequence,
+                          seconds=time.monotonic()-started,gold_exposed=False,protocol=self.policy.mode)
+            if self.tools:
+                result['tool_seconds']=sum(r['payload'].get('seconds',0) for r in self.tools.events.records()
+                    if r['kind']=='FROZEN_CALL_FINISHED' and r['payload']['call_id'].startswith(episode_id+'/tool'))
+            result['locked_sha256']=fingerprint(result)
+            self.events.append('MATH_ANSWER_LOCKED',result,time.time())
+            return result
         if self.policy.operators_enabled and self.library is not None:
             cached=[r['payload']['rows'] for r in old if r['kind']=='MATH_OPERATOR_RESULT']
             if cached:op_rows=cached[-1]

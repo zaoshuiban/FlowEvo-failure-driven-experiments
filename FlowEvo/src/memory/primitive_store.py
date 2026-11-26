@@ -8,6 +8,10 @@ from pathlib import Path
 
 from core.schemas import PrimitiveCard
 
+def known_lineages(values):
+    return sorted({v for v in values if isinstance(v, str) and v
+                   and not v.upper().startswith(('UNKNOWN', 'UNRESOLVED'))})
+
 
 class PrimitiveStore:
     """Persist, match, and update conservative executable primitives."""
@@ -72,10 +76,15 @@ class PrimitiveStore:
                 raise ValueError("PRIMITIVE_SOURCE_HASH_MISMATCH")
         if current is not None and current.validation_status != card.validation_status:
             raise ValueError("PRIMITIVE_VALIDATION_MODE_CONFLICT")
+        if current is not None and verified and (
+                current.executable_dependencies != card.executable_dependencies
+                or current.operation_contracts != card.operation_contracts
+                or current.helper_name != card.helper_name):
+            raise ValueError('PRIMITIVE_DEPENDENCY_OR_CONTRACT_DRIFT')
         if current is None:
             current = card.model_copy(deep=True)
             if verified:
-                current.independent_source_ids = list(dict.fromkeys(card.independent_source_ids or card.source_trace_ids))
+                current.independent_source_ids = known_lineages(card.independent_source_ids)
                 current.support_count = len(current.independent_source_ids)
             else:
                 current.support_count = max(1, int(current.support_count or 1))
@@ -87,8 +96,12 @@ class PrimitiveStore:
             current.helper_name = card.helper_name or current.helper_name
             current.target_entry_point = card.target_entry_point or current.target_entry_point
             if verified:
-                sources = set(current.independent_source_ids or current.source_trace_ids)
-                sources.update(card.independent_source_ids or card.source_trace_ids)
+                if (current.executable_dependencies != card.executable_dependencies
+                        or current.operation_contracts != card.operation_contracts
+                        or current.helper_name != card.helper_name):
+                    raise ValueError('PRIMITIVE_DEPENDENCY_OR_CONTRACT_DRIFT')
+                sources = set(known_lineages(current.independent_source_ids))
+                sources.update(known_lineages(card.independent_source_ids))
                 current.independent_source_ids = sorted(sources)
                 current.support_count = len(sources)
                 if current.source_sha256 and current.source_sha256 != card.source_sha256:
@@ -104,17 +117,21 @@ class PrimitiveStore:
                     current.source_skill_ids.append(skill_id)
             if current.status != "suppressed" and current.support_count >= 2:
                 current.status = "active"
+            elif verified and current.status != "suppressed":
+                current.status = "draft"
         current.updated_at = now
         current.code_path = str(self.save_code(current.primitive_id, code))
         self.upsert(current)
         return self.get(current.primitive_id) or current
 
     def observe_support(self, primitive_id, evidence):
+        if evidence.get('data_role', 'train') != 'train':
+            raise ValueError('EVALUATION_CANNOT_UPGRADE_PRIMITIVE')
         current = self.get(primitive_id)
         if current is None or current.source_sha256 != evidence.get('sha256'):
             raise ValueError('SUPPORT_VERSION_MISMATCH')
         source = evidence.get('source_lineage_id')
-        if not source or not evidence.get('passed') or not evidence.get('return_use_verified'):
+        if not known_lineages([source]) or not evidence.get('passed') or not evidence.get('return_use_verified'):
             raise ValueError('UNVERIFIED_SUPPORT')
         if not any(e.get('event') == 'returned' and e.get('sha256') == current.source_sha256
                    for e in evidence.get('actual_calls', [])):

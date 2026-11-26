@@ -21,27 +21,57 @@ def revoked_evidence(record, ledger=None):
             return True
     return False
 
-def eligible_failure(record):
-    if record.get('capability_status') in {'EXISTING_CAPABILITY_REUSE_GAP', 'CAPABILITY_STATUS_UNKNOWN', 'NON_ALGORITHMIC_FAILURE'}:
-        return False  # Retrieval/binding absence is not evidence for a new algorithm.
+def validate_training_evidence(record):
+    """Validity is independent of outcome, baseline coverage and proposed action."""
+    if (revoked_evidence(record) or record.get('data_role') not in {'train', 'development'}
+            or record.get('private_material_exposed', False)
+            or record.get('failure_type') in ENGINEERING):
+        return False
+    if record.get('domain')=='math':
+        return bool(record.get('observation_kind')=='LOCKED_MATH_SUBMISSION_AND_HOST_SCORE'
+            and record.get('execution_confirmed') is True
+            and record.get('final_math_verdict') in {'PASS','FAIL'}
+            and all(record.get(k) for k in ('locked_sha256','score_receipt_sha256','evidence_id','evidence_ref')))
     if 'evidence_qualification' in record:
         q=record['evidence_qualification']
-        return bool(not revoked_evidence(record) and record.get('data_role')=='train'
-            and isinstance(q,dict) and q.get('evidence_valid') is True
-            and q.get('acquisition_eligible') is True
+        return bool(isinstance(q,dict) and q.get('evidence_valid') is True
             and q.get('compatibility') in {'COMPATIBLE','SCOPED_COMPATIBLE'}
             and q.get('input_contract_valid') is True and q.get('expected_result_trusted') is True
             and q.get('reproduced') is True
             and all(record.get(k) for k in ('final_source_sha256','dependency_bundle_sha256','scoring_suite_sha256','evidence_id')))
-    return (not revoked_evidence(record) and record['data_role'] in {'train', 'development'} and record.get('success') is False
-            and record.get('failure_type') not in ENGINEERING and record.get('execution_confirmed') is True)
+    return record.get('execution_confirmed') is True
+
+def classify_learning_opportunity(record, baseline_manifest=None):
+    if not validate_training_evidence(record):return 'EVIDENCE_INVALID_OR_INCOMPLETE'
+    # Membership is established by a frozen snapshot, never by filesystem search.
+    baseline = (baseline_manifest or {}).get('skills', [])
+    if any(s.get('artifact_id') == record.get('artifact_id') and record.get('artifact_id')
+           and s.get('source_sha256') == record.get('final_source_sha256')
+           and s.get('callable') is True for s in baseline):return 'BASELINE_CAPABILITY'
+    if record.get('artifact_origin') == 'historical_failure_learning':return 'HISTORICAL_LEARNED_ARTIFACT'
+    if record.get('recovered_failure') is True or record.get('source_kind') == 'recovered_failure':return 'RECOVERED_FAILURE'
+    if record.get('capability_status') == 'EXISTING_CAPABILITY_REUSE_GAP':return 'BASELINE_REUSE_CHECK'
+    if record.get('capability_status') == 'NON_ALGORITHMIC_FAILURE':return 'ENGINEERING_ISSUE'
+    if record.get('success') is False:
+        return 'COVERAGE_UNKNOWN_FAILURE' if record.get('capability_status') == 'CAPABILITY_STATUS_UNKNOWN' else 'REAL_FAILURE'
+    return 'VALID_SUCCESS'
+
+def choose_learning_action(opportunity):
+    return {'BASELINE_CAPABILITY':'reuse_baseline', 'HISTORICAL_LEARNED_ARTIFACT':'import_historical',
+            'RECOVERED_FAILURE':'reuse_recovery', 'COVERAGE_UNKNOWN_FAILURE':'bounded_check',
+            'BASELINE_REUSE_CHECK':'bounded_check', 'ENGINEERING_ISSUE':'diagnose_engineering',
+            'REAL_FAILURE':'acquire_candidate', 'VALID_SUCCESS':'outcome_independent_candidate'}.get(opportunity, 'skip')
+
+def eligible_failure(record):
+    return validate_training_evidence(record) and (record.get('success') is False
+        or record.get('recovered_failure') is True or record.get('source_kind') == 'recovered_failure')
 
 def select(pool, mode, limit, seed):
     if mode not in {'G', 'G+F', 'G+U'}:
         raise ValueError('UNKNOWN_GROUP')
     ordered = sorted(pool, key=lambda r: hashlib.sha256((seed + r['problem_id']).encode()).hexdigest())
-    allowed = [r for r in ordered if not revoked_evidence(r) and r['data_role'] == 'train' and r.get('formal_training_eligible',True)
-               and ('evidence_qualification' not in r or eligible_failure(r))
+    allowed = [r for r in ordered if r['data_role'] == 'train' and r.get('formal_training_eligible',True)
+               and validate_training_evidence(r)
                and (mode == 'G+U' or mode == 'G+F' and eligible_failure(r))]
     chosen = allowed[:limit] if mode != 'G' else []
     ids = {r['problem_id'] for r in chosen}

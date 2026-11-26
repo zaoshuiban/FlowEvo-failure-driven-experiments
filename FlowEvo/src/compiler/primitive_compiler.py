@@ -121,7 +121,7 @@ class PrimitiveCompiler:
             check_source(exact)
             card = PrimitiveCard(
                 executable_dependencies=trace.executable_dependencies,
-                independent_source_ids=trace.independent_source_ids or [trace.task_id],
+                independent_source_ids=trace.independent_source_ids,
                 operation_contracts=trace.operation_contracts,
                 validation_status='source_verified_dependency_checked',
                 source_sha256=hashlib.sha256(exact.encode()).hexdigest(),
@@ -175,7 +175,7 @@ class PrimitiveCompiler:
             primitive_id = self._primitive_id(trace, helper.name, code)
             card = PrimitiveCard(
                 executable_dependencies=trace.executable_dependencies,
-                independent_source_ids=trace.independent_source_ids or [trace.task_id],
+                independent_source_ids=trace.independent_source_ids,
                 operation_contracts=trace.operation_contracts,
                 validation_status="source_verified_dependency_checked" if trace.validated_entry_point else "legacy",
                 source_sha256=hashlib.sha256(code.encode()).hexdigest(),

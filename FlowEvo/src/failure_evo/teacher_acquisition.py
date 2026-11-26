@@ -24,9 +24,9 @@ class ReplayTeacher:
         return next(self.responses)
 
 class AcquisitionScheduler:
-    def __init__(self, *, root, teacher, registry, primitive_store, sandbox, phase='train', mode='G+F', max_items=6, selected_problem_ids=None, max_attempts=1, max_operations=None, training_validator=None):
+    def __init__(self, *, root, teacher=None, registry, primitive_store, sandbox, phase='train', mode='G+F', max_items=6, selected_problem_ids=None, max_attempts=1, max_operations=None, training_validator=None):
         from failure_evo.pilot_runtime import PilotTeacher
-        if not isinstance(teacher, (ReplayTeacher, BudgetedTeacher, PilotTeacher)):
+        if teacher is not None and not isinstance(teacher, (ReplayTeacher, BudgetedTeacher, PilotTeacher)):
             raise PermissionError("REPLAY_OR_BUDGETED_TEACHER_REQUIRED")
         if max_attempts not in (1,2):raise ValueError("ACQUISITION_ATTEMPT_BOUND")
         self.max_attempts=max_attempts;self.max_operations=max_operations
@@ -35,9 +35,59 @@ class AcquisitionScheduler:
         self.is_mock=isinstance(teacher,ReplayTeacher) or bool(getattr(getattr(teacher,'transport',None),'dry',False))
         self.teacher=teacher;self.registry=registry;self.primitive_store=primitive_store
         self.sandbox=sandbox;self.phase=phase;self.mode=mode;self.max_items=max_items
-        self.count=sum(bool(json.loads(p.read_text()).get('teacher_attempts',0)) for p in self.root.glob('*/result.json'))
+        self.count=self.counters()['processed_jobs']
         self.adapter=CodeAdapter()
         self.training_validator=training_validator
+
+    def counters(self):
+        """Persisted jobs and model reservations, independent of in-memory restart."""
+        results=[json.loads(p.read_text()) for p in self.root.glob('*/result.json')]
+        jobs={p.parent.name for p in self.root.glob('*/job_started.json')}
+        jobs.update(p.parent.name for p in self.root.glob('*/result.json')
+                    if json.loads(p.read_text()).get('teacher_attempts',0))
+        sources={s for c in self.primitive_store.list_all() for s in c.independent_source_ids}
+        support_calls=0
+        for folder in (self.root/'supports').glob('*'):
+            reservations=list(folder.glob('request_*.started.json'))
+            result=folder/'result.json'
+            support_calls+=len(reservations) if reservations else len(json.loads(result.read_text()).get('attempts',[])) if result.exists() else 0
+        return dict(processed_jobs=len(jobs), imports=sum(r.get('source_kind')=='historical_artifact_import' for r in results),
+                    independent_sources=len(sources), teacher_requests=sum(r.get('teacher_attempts',0) for r in results)+support_calls)
+
+    def import_verified_artifact(self, artifact_manifest, validation_receipt, baseline_manifest):
+        """Import an existing model artifact, without Teacher or student mutation."""
+        from failure_evo.artifact_import import validate_artifact, validation_projection, compile_verified_operations
+        from failure_evo.contracts import fingerprint
+        from core.schemas import VerifierFeedback
+        if self.phase not in {'train','development'}:raise PermissionError('IMPORT_OUTSIDE_LEARNING_PHASE')
+        code=validate_artifact(artifact_manifest,baseline_manifest)
+        validation=validation_projection(validation_receipt,artifact_manifest)
+        identity={k:v for k,v in artifact_manifest.items() if k!='imported_at'}
+        key='import_'+fingerprint(identity)[:24];folder=self.root/key
+        if (folder/'result.json').exists():return json.loads((folder/'result.json').read_text())
+        if not (folder/'job_started.json').exists():
+            if self.count>=self.max_items:raise RuntimeError('ACQUISITION_BUDGET_EXHAUSTED')
+            folder.mkdir(parents=True,exist_ok=True)
+            (folder/'job_started.json').write_text(json.dumps(dict(source_kind='historical_artifact_import',identity_sha256=fingerprint(identity))))
+            self.count+=1
+        # No old executed_code, private score, or synthetic student recovery enters this trace.
+        feedback=VerifierFeedback(benchmark='math',task_id=artifact_manifest['artifact_id'],passed=True,
+                                  summary='Frozen entry validated; see receipt reference.')
+        trace=ExecutionTrace(trace_id=key,task_id=artifact_manifest['artifact_id'],family='math',benchmark='math',
+            query=artifact_manifest['operation_contract']['purpose'],success=True,code_history=[code],
+            attempts=[AttemptRecord(attempt_index=0,stage='historical_artifact_import',candidate_code=code,verifier_feedback=feedback)],
+            verifier_feedback=[feedback],executable_dependencies=artifact_manifest['dependencies'],
+            validated_entry_point=artifact_manifest['entry_point'],independent_source_ids=artifact_manifest['source_lineage_ids'],
+            operation_contracts={artifact_manifest['entry_point']:artifact_manifest['operation_contract']},
+            episode_provenance='historical_artifact_import',task_pattern='explicit_computation')
+        cards=compile_verified_operations(trace,self.primitive_store,manifest=artifact_manifest,max_operations=1)
+        if not cards:raise ValueError('VALIDATED_ENTRY_NOT_COMPILED')
+        result=dict(status='IMPORTED',source_kind='historical_artifact_import',artifact_manifest=artifact_manifest,
+            validation=validation,compiled_operations=cards,teacher_attempts=0,paid_model_requests=0,new_algorithm_generations=0,
+            student_success_mutated=False,math_frozen_execution_ready=not bool(artifact_manifest['dependencies'].get('modules')),
+            math_teacher_acquisition_ready=False)
+        (folder/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+        return result
 
     def _independent_check(self,task,code,bundle):
         if self.training_validator is None:return None
@@ -46,6 +96,15 @@ class AcquisitionScheduler:
             raise ValueError('PRIVATE_TRAINING_PROJECTION_VIOLATION')
         return result
 
+    def on_math_task_end(self, source_event, *, validator, baseline_catalog, job_id):
+        """Thin domain dispatch; scalar evidence is not a synthetic code trace."""
+        from failure_evo.acquisition_adapters import MathAcquisitionAdapter
+        if self.phase!='train':raise RuntimeError('MATH_ACQUISITION_TRAIN_ONLY')
+        if self.selected_problem_ids is not None and source_event['problem_id'] not in self.selected_problem_ids:
+            raise PermissionError('MATH_SOURCE_NOT_IN_FROZEN_SELECTION')
+        return MathAcquisitionAdapter().acquire(self,source_event,validator=validator,
+            baseline_catalog=baseline_catalog,job_id=job_id)
+
     def on_task_end(self, task, student, *, opportunity=None):
         if self.phase not in {'train','development'}:raise RuntimeError('TEACHER_UNAVAILABLE_IN_EVALUATION')
         if self.selected_problem_ids is not None and task.task_id not in self.selected_problem_ids:
@@ -53,7 +112,7 @@ class AcquisitionScheduler:
         record=dict(problem_id=task.task_id, domain='code', data_role=task.metadata.get('data_role'), success=student.success,
                     failure_type=student.failure_type, execution_confirmed=bool(student.attempts and student.verifier_feedback and student.verifier_feedback[-1].executed_code),
                     capability_family_id=task.metadata.get('capability_family_id','unclassified'),
-                    source_lineage_id=task.metadata.get('source_lineage_id',task.task_id),
+                    source_lineage_id=task.metadata.get('source_lineage_id','UNKNOWN'),
                     duplicate_group_id=task.metadata.get('duplicate_group_id',task.task_id), exposure_status='exposed',
                     actor=task.metadata.get('actor_model','unspecified'), actor_config=task.metadata.get('actor_config',{}),
                     initial_library=task.metadata.get('initial_library','unspecified'), observed_at=datetime.now(timezone.utc).isoformat(),
@@ -75,7 +134,7 @@ class AcquisitionScheduler:
         if (folder/'result.json').exists():return json.loads((folder/'result.json').read_text())
         result=dict(observed_failure=record if not student.success else None, source_record=record,
                     capability=dict(capability_family_id=record['capability_family_id'], judgment='candidate_hypothesis', failure_trace=student.trace_id if not student.success else None),
-                    start_mode='fresh_task', teacher_model=self.teacher.model, response_kind='mock' if self.is_mock else 'live',
+                    start_mode='fresh_task', teacher_model=getattr(self.teacher,'model',None), response_kind='mock' if self.is_mock else 'live',
                     student_success=student.success, teacher_success=False, status='PREPARED', paid_model_requests=0)
         result['source_kind']='native_recovery_reuse' if recovered else 'teacher_new_implementation'
         if recovered:result['response_kind']='native_existing_recovery'
@@ -84,6 +143,7 @@ class AcquisitionScheduler:
             (folder/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
             return result
         if self.count>=self.max_items:result['status']='ACQUISITION_BUDGET_EXHAUSTED';return save()
+        if not recovered and self.teacher is None:raise PermissionError('TEACHER_REQUIRED_FOR_NEW_IMPLEMENTATION')
         try:
             public=self.adapter.public_view(task)
         except ValueError as exc:
@@ -100,6 +160,7 @@ class AcquisitionScheduler:
         wire=json.dumps(payload,ensure_ascii=False)
         result['request']=payload;result['input_measurement']=dict(serialized_bytes=len(wire.encode()),input_token_estimate=None,provider_input_tokens=None,output_token_limit=None,reasoning_limit=None,source_bytes_limit=64000,worker_state_limit=None,worker_return_limit=None)
         (folder/'student_trace.json').write_text(student.model_dump_json(indent=2))
+        (folder/'job_started.json').write_text(json.dumps(dict(source_kind=result['source_kind'])))
         self.count+=1
         result['teacher_attempts']=0
         result['attempt_records']=[]
@@ -117,6 +178,7 @@ class AcquisitionScheduler:
                     side_effects='as in the preserved source; isolated execution',failure='unsupported outside the stated input contract')})
             else:
                 result['teacher_attempts']+=1
+                save()  # Reserve before delivery; unknown requests are never erased on restart.
                 try:
                     response=self.teacher.request(payload,phase=self.phase)
                 except BaseException as exc:
@@ -165,19 +227,13 @@ class AcquisitionScheduler:
         (folder/('recovery_success_trace.json' if recovered else 'teacher_success_trace.json')).write_text(trace.model_dump_json(indent=2))
         result['source_trace_id']=trace.trace_id
         if not recovered:result['teacher_trace_id']=trace.trace_id
-        admitted=admit_compiled_trace(trace,provenance=trace.episode_provenance,registry=self.registry,timeout_seconds=self.sandbox.timeout_seconds,sandbox=self.sandbox,dedup_keys=existing_dedup_keys(self.registry))
+        admitted=admit_compiled_trace(trace,provenance=trace.episode_provenance,registry=self.registry,timeout_seconds=self.sandbox.timeout_seconds,sandbox=self.sandbox,dedup_keys=existing_dedup_keys(self.registry),validate_operation_draft=True)
         result['native_admission']=admitted.__dict__
-        candidates=PrimitiveCompiler().compile_success_primitives(trace)
-        # The teacher must actually supply an operation contract; no human splitting.
-        candidates=[c for c in candidates if isinstance(contracts.get(c.card.helper_name),dict) and all(k in contracts[c.card.helper_name] for k in ['purpose','parameters','preconditions','output','side_effects','failure'])]
-        if self.max_operations is not None:candidates=candidates[:self.max_operations]
         result['compiled_operations']=[]
-        for c in candidates:
-            # Native gatekeeper success is necessary; drafts do not get forced active.
-            if not admitted.admitted:continue
-            card=self.primitive_store.observe_candidate(c.card,c.code)
-            result['compiled_operations'].append(card.model_dump(mode='json'))
-        result['status']=('SUCCESS_WITHOUT_REUSABLE_OPERATION' if not candidates else 'ADMITTED_EXECUTABLE_SKILL' if any(c['status']=='active' for c in result['compiled_operations']) else 'COMPILED_NOT_ADMITTED')
+        if admitted.operation_draft_allowed:
+            from failure_evo.artifact_import import compile_verified_operations
+            result['compiled_operations']=compile_verified_operations(trace,self.primitive_store,max_operations=self.max_operations)
+        result['status']=('SUCCESS_WITHOUT_REUSABLE_OPERATION' if not result['compiled_operations'] else 'ADMITTED_EXECUTABLE_SKILL' if any(c['status']=='active' for c in result['compiled_operations']) else 'COMPILED_NOT_ADMITTED')
         return save()
 
     def support_frozen(self, candidate_id, task):
@@ -186,9 +242,12 @@ class AcquisitionScheduler:
         from failure_evo.pilot_runtime import write_json
         if self.phase!='train' or task.metadata.get('data_role')!='train':
             raise RuntimeError('DRAFT_ONLY_IN_TRAINING_SUPPORT')
+        if self.teacher is None:raise PermissionError('TEACHER_REQUIRED_FOR_SUPPORT_PROGRAM')
         card=self.primitive_store.get(candidate_id)
         if card is None:raise ValueError('MISSING_CANDIDATE')
         lineage=task.metadata['source_lineage_id']
+        from memory.primitive_store import known_lineages
+        if not known_lineages([lineage]):raise ValueError('SUPPORT_LINEAGE_UNKNOWN')
         frozen=card.source_sha256
         folder=self.root/'supports'/candidate_id
         result_path=folder/'result.json'
@@ -211,6 +270,7 @@ class AcquisitionScheduler:
             source_lineage_id=lineage,attempts=[],status='SUPPORT_FAILED')
         write_json(folder/'started.json',dict(candidate_id=candidate_id,sha256=frozen,support_problem_id=task.task_id))
         for i in range(self.max_attempts):
+            write_json(folder/f'request_{i}.started.json',dict(index=i,source_lineage_id=lineage))
             response=self.teacher.request(payload,phase='train')
             code=response.get('code','') if isinstance(response,dict) else ''
             feedback=None;events=[];ablation=None;reason='';independent=None
@@ -236,7 +296,7 @@ class AcquisitionScheduler:
                     with self.sandbox.bind_dependencies(poison):
                         ablation=self.adapter.verify(task,code,self.sandbox,public)
                     if not ablation.passed:
-                        evidence=dict(task_id=task.task_id,source_lineage_id=lineage,sha256=frozen,passed=True,
+                        evidence=dict(task_id=task.task_id,data_role='train',source_lineage_id=lineage,sha256=frozen,passed=True,
                             actual_calls=events,return_use_verified=True,program_sha256=sha(code),
                             ablation_passed=False,evidence_path=str(result_path))
                         accepted=self.primitive_store.observe_support(candidate_id,evidence)

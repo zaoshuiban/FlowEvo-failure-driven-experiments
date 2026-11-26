@@ -5,6 +5,31 @@ from .contracts import fingerprint
 from .workflow_protocol_v2 import SharedTransport,prepare,Limits
 from .model_api import DeepSeekGenerator,configured_api_key
 
+def solver_channel(mode):
+    return {'actor_tools_v1':'math-solver-actor-tools-v1','actor_tools_v2':'math-solver-actor-tools-v2',
+            'actor_tools_diagnostic_v1':'math-solver-common-interface-diagnostic-v1',
+            'actor_tools_diagnostic_v2':'math-solver-common-interface-bounded-v1','legacy':'math-solver-no-gold-v1'}[mode]
+
+def validate_solver_messages(messages, policy):
+    if policy.mode in {'actor_tools_v1','actor_tools_v2','actor_tools_diagnostic_v1','actor_tools_diagnostic_v2'}:
+        if policy.mode=='actor_tools_diagnostic_v2':
+            from .math_bounded_protocol import validate_actor_messages
+        elif policy.mode=='actor_tools_diagnostic_v1':
+            from .math_diagnostic_protocol import validate_actor_messages
+        elif policy.mode=='actor_tools_v2':
+            from .math_scalar_protocol import validate_actor_messages
+        else:
+            from .math_actor_tools import validate_actor_messages
+        body=validate_actor_messages(messages)
+        if body['remaining_requests']+len(body['transcript'])!=policy.actor_requests:
+            raise ValueError('ACTOR_REQUEST_SLOT_DRIFT')
+        return
+    if len(messages)!=2 or any(set(m)!={'role','content'} or not isinstance(m['content'],str) for m in messages):raise ValueError('strict solver messages required')
+    if messages[0]['role']!='system' or messages[1]['role']!='user':raise ValueError('solver message roles')
+    from code_math.no_gold import SOLVER_SYSTEM,REVIEW_SYSTEM,CONCISE_SOLVER_SYSTEM,CONCISE_REVIEW_SYSTEM
+    allowed=(SOLVER_SYSTEM,REVIEW_SYSTEM) if policy.delivery_profile=='legacy' else (CONCISE_SOLVER_SYSTEM,CONCISE_REVIEW_SYSTEM)
+    if messages[0]['content'] not in allowed:raise ValueError('unfrozen solver system prompt')
+
 class NoGoldSolverChannel:
     def __init__(self,budget,path,*,authorization=None,mock=False,sender=None,network_policy=None):
         self.budget=budget;self.events=EvidenceStore(path);self.authorization=authorization;self.mock=mock;self.sender=sender
@@ -16,13 +41,10 @@ class NoGoldSolverChannel:
 
     def generate_no_gold(self,*,messages,policy,request_id):
         cfg=self.budget.config
-        expected=dict(run_id=cfg['run_id'],protocol_hash=cfg['protocol_hash'],model='deepseek-flash',max_cost_microusd=cfg['max_cost_microusd'],paid_api_authorized=True,channel='math-solver-no-gold-v1')
+        channel=solver_channel(policy.mode)
+        expected=dict(run_id=cfg['run_id'],protocol_hash=cfg['protocol_hash'],model='deepseek-flash',max_cost_microusd=cfg['max_cost_microusd'],paid_api_authorized=True,channel=channel)
         if not self.mock and self.authorization!=expected:raise PermissionError('new math Run/channel budget authorization required')
-        if len(messages)!=2 or any(set(m)!={'role','content'} or not isinstance(m['content'],str) for m in messages):raise ValueError('strict solver messages required')
-        if messages[0]['role']!='system' or messages[1]['role']!='user':raise ValueError('solver message roles')
-        from code_math.no_gold import SOLVER_SYSTEM,REVIEW_SYSTEM,CONCISE_SOLVER_SYSTEM,CONCISE_REVIEW_SYSTEM
-        allowed=(SOLVER_SYSTEM,REVIEW_SYSTEM) if policy.delivery_profile=='legacy' else (CONCISE_SOLVER_SYSTEM,CONCISE_REVIEW_SYSTEM)
-        if messages[0]['content'] not in allowed:raise ValueError('unfrozen solver system prompt')
+        validate_solver_messages(messages,policy)
         prepared=prepare(messages,limits=Limits(input_token_upper=policy.input_upper,output_tokens=policy.output_tokens),temperature=policy.temperature)
         old=[r for r in self.events.records() if r['payload'].get('request_id')==request_id]
         if old:

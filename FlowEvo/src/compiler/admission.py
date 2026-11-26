@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,12 @@ class CompileAdmissionResult:
     admission_bank: str = ""
     checks: dict[str, bool] = field(default_factory=dict)
     metrics: dict[str, Any] = field(default_factory=dict)
+    source_validated: bool = False
+    operation_draft_allowed: bool = False
+    registry_entry_added: bool = False
+    operation_validation_reason: str = "not_requested"
+    dependencies_validated: bool = False
+    contract_validated: bool = False
 
 
 def normalize_code(code: str) -> str:
@@ -86,7 +92,7 @@ def _admission_bank(card) -> str:
     return "active_seed_only"
 
 
-def admit_compiled_trace(
+def _admit_compiled_trace(
     trace: ExecutionTrace,
     *,
     provenance: str,
@@ -267,3 +273,48 @@ def admit_compiled_trace(
         checks=result.checks,
         metrics=result.metrics,
     )
+
+
+def admit_compiled_trace(trace, *, validate_operation_draft=False, **kwargs):
+    """Whole-task publication and operation validation are separate decisions.
+
+    Opt-in acquisition replays dedup/shadow sources; their registry status is not
+    evidence. Existing whole-task publication policy is otherwise unchanged.
+    """
+    result = _admit_compiled_trace(trace, **kwargs)
+    added = result.status != 'deduped' and not result.checks.get('shadow_promotion', False)
+    result = replace(result, registry_entry_added=added)
+    if not validate_operation_draft:
+        return result
+    source_validated=False;dependencies_validated=False;contract_validated=False
+    try:
+        from failure_evo.skill_runtime import check_source, validate_bundle
+        from failure_evo.artifact_import import validate_contract
+        source = trace.attempts[-1].candidate_code if trace.attempts else trace.code_history[-1]
+        if not trace.success or not trace.validated_entry_point:
+            raise ValueError('VALIDATED_SOURCE_IDENTITY_REQUIRED')
+        check_source(source)
+        checks = result.checks
+        if result.status == 'deduped' or kwargs.get('force_shadow'):
+            # Fresh, identity-bound replay: no trust in a dedup marker or shadow.
+            card, _ = Compiler(skills_root=os.fspath(kwargs['registry'].skills_root)).compile(
+                trace=trace, provenance=kwargs['provenance'])
+            gate = GateKeeper(sandbox=kwargs.get('sandbox') or Sandbox(
+                timeout_seconds=kwargs['timeout_seconds'])).validate(code=source, card=card)
+            checks = gate.checks
+        valid = bool(checks.get('fresh_world_source_replay') and checks.get('static_safety_scan'))
+        valid = valid and all(v for k, v in checks.items() if k not in {
+            'same_family_perturbation_replay_supported', 'unsupported_family_replay'})
+        source_validated=valid
+        validate_bundle(trace.executable_dependencies)
+        for module in trace.executable_dependencies.get('modules', {}).values():check_source(module['source'])
+        dependencies_validated=True
+        if not trace.operation_contracts:raise ValueError('OPERATION_CONTRACT_REQUIRED')
+        for contract in trace.operation_contracts.values():validate_contract(contract, typed=False)
+        contract_validated=True
+        return replace(result, source_validated=valid, operation_draft_allowed=valid,
+                       dependencies_validated=True,contract_validated=True,
+                       operation_validation_reason='validated' if valid else 'source_replay_or_safety_failed')
+    except (ValueError, SyntaxError, IndexError) as exc:
+        return replace(result,source_validated=source_validated,dependencies_validated=dependencies_validated,
+                       contract_validated=contract_validated,operation_validation_reason=str(exc))

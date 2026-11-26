@@ -3,6 +3,10 @@ import ast
 from core.utils import visible_public_tests, infer_task_entry_point
 from eval.verifier import verify_function_task
 
+# Explicit math path: locked scalar submissions and real operation execution,
+# never fabricated function-task assertions or CodeAdapter verification.
+from failure_evo.math_acquisition import MathAcquisitionAdapter
+
 class CodeAdapter:
     status = 'READY_MBPP_HUMANEVAL_PUBLIC_ASSERTS'
     def enhanced_training_projection(self, task, source, qualified_record):
@@ -49,6 +53,8 @@ class CodeAdapter:
 
 class MathAdapter:
     status = 'ADAPTER_NOT_READY'
+    teacher_acquisition_status = 'ADAPTER_NOT_READY'
+    frozen_execution_status = 'READY_EXPLICIT_POSITIONAL_STDLIB_ENTRY_V1'
     missing = ['teacher success adjudication respecting no_gold', 'native solver operation selection/resumption']
     def public_view(self, task):
         from code_math.no_gold import PublicMathTask

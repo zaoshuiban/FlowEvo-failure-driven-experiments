@@ -70,7 +70,23 @@ def validate_bundle(bundle):
             raise ValueError('DEPENDENCY_MISSING_OR_CHANGED')
 
 
-def bundle_from_cards(cards, *, training_support=None, development_permission=None):
+def check_development_permission(card, permission, *, run_id, task_id):
+    from failure_evo.contracts import fingerprint
+    if (not permission or permission.get('version') != 'draft-permission-v1'
+            or permission.get('scope') not in {'development_diagnostic', 'training_support', 'fixed_library_evaluation'}
+            or not run_id or permission.get('run_id') != run_id
+            or task_id not in permission.get('task_ids', [])
+            or type(permission.get('max_calls')) is not int or permission['max_calls'] < 1):
+        raise ValueError('DRAFT_PERMISSION_SCOPE_MISMATCH')
+    expected=dict(source_sha256=card['source_sha256'],
+                  contract_sha256=fingerprint(card['operation_contracts'][card['helper_name']]),
+                  dependency_sha256=fingerprint(card.get('executable_dependencies', {})),
+                  entry_point=card['helper_name'])
+    if permission.get('allowed', {}).get(card['primitive_id']) != expected:
+        raise ValueError('DRAFT_PERMISSION_VERSION_MISMATCH')
+    return True
+
+def bundle_from_cards(cards, *, training_support=None, development_permission=None, run_id=None, task_id=None):
     bundle = {'modules': {}, 'entries': {}, 'card_names': {}}
     def merge(other):
         validate_bundle(other)
@@ -80,10 +96,11 @@ def bundle_from_cards(cards, *, training_support=None, development_permission=No
                     raise ValueError('DEPENDENCY_BINDING_CONFLICT')
                 bundle[field][key] = val
     for card in cards:
-        development_allowed = bool(development_permission
+        strict = bool(card.get('artifact_manifest') and card['status']=='draft' or (development_permission or {}).get('version') == 'draft-permission-v1')
+        development_allowed = check_development_permission(card, development_permission, run_id=run_id, task_id=task_id) if strict else bool(development_permission
             and development_permission.get('scope') == 'development_diagnostic'
             and development_permission.get('allowed', {}).get(card['primitive_id']) == card.get('source_sha256'))
-        draft_allowed = card['status'] == 'draft' and (development_allowed or training_support == (card['primitive_id'], card.get('source_sha256')))
+        draft_allowed = card['status'] == 'draft' and (development_allowed or not strict and training_support == (card['primitive_id'], card.get('source_sha256')))
         if (card['status'] != 'active' and not draft_allowed) or card.get('validation_status') != 'source_verified_dependency_checked':
             raise ValueError('EXECUTABLE_SKILL_NOT_VALIDATED')
         source = Path(card['code_path']).read_text()

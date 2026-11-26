@@ -8,7 +8,7 @@ from .contracts import canonical,fingerprint
 from .evidence import EvidenceStore
 from .persistent_budget import PersistentBudget
 from .run_health import assert_run_healthy,RunUnhealthy
-from .math_transport import NoGoldSolverChannel
+from .math_transport import NoGoldSolverChannel,validate_solver_messages,solver_channel
 from .workflow_protocol_v2 import prepare,Limits
 from .operator_version_gate import VersionGate
 from .math_router import UnifiedMathRouter,MathQuality
@@ -39,19 +39,21 @@ def budget(path,run,ph,*,calls,tools=0):
 class DurableSolver:
     """Recover only a fully received, usage-settled request; never resend consumed IDs."""
     durable_replay=True
-    def __init__(self,path,b,*,engineering=False,sender=None,health=lambda:None,network_policy=None):
+    def __init__(self,path,b,*,engineering=False,sender=None,health=lambda:None,network_policy=None,mode='legacy'):
         self.budget=b;self.health=health;self.path=Path(path)
         self.cache=EvidenceStore(self.path/'response_cache.jsonl')
         cfg=b.config
         auth=dict(run_id=cfg['run_id'],protocol_hash=cfg['protocol_hash'],model='deepseek-flash',
-            max_cost_microusd=cfg['max_cost_microusd'],paid_api_authorized=True,channel='math-solver-no-gold-v1')
+            max_cost_microusd=cfg['max_cost_microusd'],paid_api_authorized=True,channel=solver_channel(mode))
         self.channel=NoGoldSolverChannel(b,self.path/'requests.jsonl',authorization=auth,mock=engineering,sender=sender,network_policy=network_policy)
     def generate_no_gold(self,*,messages,policy,request_id):
         self.health()
+        validate_solver_messages(messages,policy)
         prepared=prepare(messages,limits=Limits(input_token_upper=policy.input_upper,output_tokens=policy.output_tokens),temperature=policy.temperature)
         cached=[r['payload'] for r in self.cache.records() if r['payload']['request_id']==request_id]
         if cached:
             if len(cached)!=1 or cached[0]['wire_sha256']!=prepared.sha256:raise PermissionError('replay wire drift')
+            if self.budget.request_state(request_id)['status']!='settled':raise RunUnhealthy('cached response usage is not settled')
             return cached[0]['response']
         old=[r for r in self.channel.events.records() if r['payload'].get('request_id')==request_id]
         if old and self.budget.safe_pre_send(self.budget.request_state(request_id),self.channel.network_policy):

@@ -444,6 +444,7 @@ class WorkflowMemoryCard(BaseModel):
 
 
 class PrimitiveCard(BaseModel):
+    artifact_manifest: dict[str, Any] = Field(default_factory=dict)
     support_evidence: list[dict[str, Any]] = Field(default_factory=list)
     executable_dependencies: dict[str, Any] = Field(default_factory=dict)
     validated_entry_point: str = ""
