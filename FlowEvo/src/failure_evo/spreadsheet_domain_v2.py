@@ -1,0 +1,154 @@
+"""Shared v2: native tools, bounded intact history, objective state, exit artifacts.
+No model call occurs here. No legacy frozen source or score is changed.
+"""
+import json,subprocess,time,tarfile,os
+from pathlib import Path
+from .spreadsheet_domain import DockerEpisode,canonical,digest,EpisodeLimit
+from .runtime import BudgetExhausted
+VERSION='wf-sb-common-v2'
+SYSTEM='''Solve the public spreadsheet task using the registered tools. Ordinary reasoning,
+Bash/Python, openpyxl, pandas, NumPy and LibreOffice are available. Network is
+disabled. Copy public /input files into /workspace to edit them. Use bash for
+complete multiline scripts or any necessary inspection, execution and repair.
+Check helper assumptions and finish all remaining task requirements after its
+return. No private scoring feedback is available. Use the finish tool only after
+a valid completed workbook has been saved in /workspace. Text alone does not
+submit a workbook. Use native tool_calls, not textual JSON, DSML or XML tags.
+Tool errors and format corrections consume the same budget: 32 requests,
+128 tool calls, 200000 input tokens, 32000 output tokens, 1200 seconds.
+The host state lists only files and budget progress; it does not judge correctness.'''
+TOOLS=[{'type':'function','function':{'name':name,'description':description,'parameters':{'type':'object','properties':{field:{'type':'string'}},'required':[field],'additionalProperties':False}}} for name,field,description in [('bash','command','Execute a complete Bash command, multiline Python script or installed general tool in /workspace.'),('finish','output_path','Submit an existing completed .xlsx workbook inside /workspace for final scoring.')]]
+def strict_json(text):
+ def pairs(items):
+  d={}
+  for k,v in items:
+   if k in d:raise ValueError('DUPLICATE_KEY')
+   d[k]=v
+  return d
+ return json.loads(text,object_pairs_hook=pairs)
+def parse_calls(raw):
+ choice=raw['choices'][0]
+ if choice.get('finish_reason') not in ('tool_calls','stop'):raise ValueError('INCOMPLETE_DELIVERY')
+ m=choice['message'];calls=m.get('tool_calls')
+ if not isinstance(calls,list) or not calls or len(calls)>8:raise ValueError('NATIVE_TOOL_CALL_REQUIRED')
+ result=[];seen=set()
+ for c in calls:
+  if c.get('type')!='function' or not isinstance(c.get('id'),str) or not c['id'] or c['id'] in seen:raise ValueError('CALL_ID_INVALID')
+  seen.add(c['id']);f=c['function'];name=f['name'];args=strict_json(f['arguments']);field={'bash':'command','finish':'output_path'}.get(name)
+  if not field or not isinstance(args,dict) or set(args)!={field} or not isinstance(args[field],str) or not args[field].strip():raise ValueError('TOOL_ARGUMENT_INVALID')
+  if name=='finish':
+   p=Path(args[field])
+   if not p.is_absolute() or not p.is_relative_to('/workspace') or '..' in p.parts or p.suffix!='.xlsx':raise ValueError('OUTPUT_PATH_INVALID')
+  result.append((c['id'],name,args[field]))
+ if any(c[1]=='finish' for c in result) and len(result)!=1:raise ValueError('FINISH_MUST_BE_ONLY_CALL')
+ return {'role':'assistant','content':m.get('content'),'tool_calls':calls},result
+
+def build_request(public,blocks,state,*,used_requests=0,remaining_input=200000,remaining_output=32000,correction=None):
+ if set(public)-{'id','instruction','instruction_type','answer_position','group_id','input_sha256'}:raise ValueError('PRIVATE_FIELDS')
+ task={k:public[k] for k in ('instruction','instruction_type','answer_position')};task['input_path']='/input/input.xlsx'
+ # Keep whole call/result blocks. 24 valid messages; no orphan tool responses.
+ selected=list(blocks)
+ while sum(len(x) for x in selected)>24:selected.pop(0)
+ fixed=[{'role':'system','content':SYSTEM},{'role':'user','content':canonical(task)}]
+ progress={'requests_used':used_requests,'requests_limit':32,'workspace':state}
+ if used_requests>=24:progress['reminder']='Call finish once the output workbook is verified; remaining requests are limited.'
+ tail=[{'role':'user','content':'[Workspace State] '+canonical(progress)}]
+ if correction:tail.append({'role':'user','content':correction})
+ while True:
+  wire=dict(model='deepseek-flash',thinking={'type':'disabled'},temperature=0,max_tokens=min(8192,remaining_output),stream=False,tools=TOOLS,tool_choice='auto',messages=fixed+[m for block in selected for m in block]+tail)
+  upper=len(canonical(wire).encode())+256
+  if upper<=min(remaining_input,96000):break
+  if not selected:raise EpisodeLimit('INPUT_BUDGET')
+  selected.pop(0)
+ if wire['max_tokens']<=0:raise EpisodeLimit('OUTPUT_BUDGET')
+ return wire,{'input_token_upper':upper,'history_blocks':len(selected),'history_messages':sum(map(len,selected)),'estimator':'UTF8_BYTES_PLUS_256_UPPER','wire_input_cap':95744}
+
+class PreservingEpisode(DockerEpisode):
+ def workspace_state(self):
+  code='''import os,json,stat
+from pathlib import Path
+files=[]
+for root,dirs,names in os.walk('/workspace',followlinks=False):
+ dirs[:]=sorted(d for d in dirs if not Path(root,d).is_symlink())
+ for n in sorted(names):
+  p=Path(root,n);s=p.lstat()
+  if stat.S_ISREG(s.st_mode):files.append({'path':str(p),'bytes':s.st_size,'mtime_ns':s.st_mtime_ns})
+  if len(files)>=200:break
+ if len(files)>=200:break
+print(json.dumps({'files':files,'listing_cap':200}))'''
+  try:
+   p=subprocess.run(['docker','exec',self.name,'python','-c',code],capture_output=True,timeout=5)
+   return json.loads(p.stdout) if p.returncode==0 else {'status':'UNAVAILABLE'}
+  except Exception:return {'status':'UNAVAILABLE'}
+ def preserve(self):
+  if getattr(self,'preserved',False):return
+  self.preserved=True;receipt={'purpose':'DIAGNOSTIC_ONLY_NOT_FINISH','status':'UNAVAILABLE'}
+  try:
+   # Stop all unprivileged workload processes, retaining tmpfs for a privileged
+   # host-controlled read-only exporter. No extra privileges given to Actor.
+   stop="import os,signal; [(os.kill(int(p),signal.SIGSTOP)) for p in os.listdir('/proc') if p.isdigit() and int(p)>1 and os.stat('/proc/'+p).st_uid==65534]"
+   subprocess.run(['docker','exec','--user','0',self.name,'python','-c',stop],capture_output=True,timeout=5)
+   target=self.archive/'workspace.final.tar'
+   with target.open('wb') as f:
+    subprocess.run(['docker','exec','--user','0',self.name,'tar','-C','/workspace','-cf','-','.'],stdout=f,stderr=subprocess.PIPE,check=True,timeout=20)
+   receipt.update(status='PRESERVED',sha256=digest(target),bytes=target.stat().st_size)
+   # Do not extract untrusted tar members into the host filesystem.
+   with tarfile.open(target) as t:receipt['members']=[{'name':x.name,'size':x.size,'type':x.type.decode(errors='replace')} for x in t]
+  except Exception as e:receipt['error_type']=type(e).__name__
+  (self.archive/'Artifact_Preservation.json').write_text(json.dumps(receipt,indent=2))
+ def bash(self,command):
+  if self.calls>=128 or self.remaining<=0:raise EpisodeLimit('TOOL_BUDGET')
+  self.calls+=1;start=time.monotonic();folder=self.archive/f'tool_{self.calls:03}';folder.mkdir()
+  with (folder/'stdout').open('wb') as out,(folder/'stderr').open('wb') as err:
+   try:
+    p=subprocess.run(['docker','exec',self.name,'/usr/bin/time','-v','-o',f'/workspace/.resource_{self.calls}.txt','bash','-lc',command],stdout=out,stderr=err,timeout=min(120,self.remaining))
+    result={'status':'COMPLETED' if p.returncode==0 else 'EXECUTION_ERROR','exit_code':p.returncode}
+   except subprocess.TimeoutExpired:
+    self.preserve();result={'status':'TIMEOUT','exit_code':None,'terminal':True}
+  result.update(command=command,elapsed_seconds=time.monotonic()-start)
+  (folder/'Receipt.json').write_text(json.dumps(result,indent=2))
+  for key in ('stdout','stderr'):
+   with (folder/key).open('rb') as f:
+    f.seek(0,2);size=f.tell();f.seek(max(0,size-12000));result[key]=f.read().decode(errors='replace')
+   result[key+'_bytes']=size;result[key+'_truncated']=size>12000
+  return result
+ def __exit__(self,*exc):
+  try:self.preserve()
+  finally:super().__exit__(*exc)
+
+def run_episode(public,session,request,archive):
+ archive=Path(archive);archive.mkdir(parents=True,exist_ok=True);blocks=[];correction=None;ins=outs=requests=external=0
+ result={'status':'FAIL','reason':'EPISODE_BUDGET_EXHAUSTED'}
+ for i in range(32):
+  try:wire,bound=build_request(public,blocks,session.workspace_state(),used_requests=requests,remaining_input=200000-ins,remaining_output=32000-outs,correction=correction)
+  except EpisodeLimit:break
+  (archive/f'request_{i}.json').write_text(canonical(wire))
+  try:raw=request(wire,bound,i)
+  except BudgetExhausted:result={'status':'INCOMPLETE','reason':'GLOBAL_BUDGET_EXHAUSTED'};break
+  except EpisodeLimit:break
+  requests+=1;(archive/f'response_{i}.json').write_text(canonical(raw));u=raw.get('usage',{})
+  if any(type(u.get(k))!=int or u[k]<0 for k in ['prompt_tokens','completion_tokens']):raise ValueError('USAGE_UNKNOWN')
+  if u['prompt_tokens']>bound['input_token_upper'] or u['completion_tokens']>wire['max_tokens']:raise ValueError('USAGE_EXCEEDS_RESERVE')
+  ins+=u['prompt_tokens'];outs+=u['completion_tokens']
+  try:message,calls=parse_calls(raw)
+  except (ValueError,KeyError,TypeError):
+   correction='Previous response was not a complete valid native tool call. Use the registered bash or finish tool. Do not emit DSML, textual action JSON, or code fences.';continue
+  correction=None;block=[message];terminal=False
+  for call_id,name,value in calls:
+   if external>=128:terminal=True;break
+   external+=1
+   try:
+    if name=='finish':
+     path=session.artifact(value)
+     if path:
+      result={'status':'LOCKED_UNSCORED','output_path':str(path),'output_sha256':digest(path)};terminal=True;break
+     feedback={'status':'OUTPUT_MISSING_OR_INVALID_WORKBOOK'}
+    else:feedback=session.bash(value)
+   except BudgetExhausted:result={'status':'INCOMPLETE','reason':'GLOBAL_BUDGET_EXHAUSTED'};terminal=True;break
+   except EpisodeLimit:terminal=True;break
+   block.append({'role':'tool','tool_call_id':call_id,'content':canonical(feedback)})
+   if feedback.get('terminal'):result={'status':'FAIL','reason':'TOOL_TIMEOUT'};terminal=True;break
+  if terminal:break
+  blocks.append(block)
+ result.update(requests=requests,input_tokens=ins,output_tokens=outs,tool_calls=session.calls,external_tool_calls=external)
+ (archive/'Locked.json').write_text(json.dumps(result,indent=2));return result
