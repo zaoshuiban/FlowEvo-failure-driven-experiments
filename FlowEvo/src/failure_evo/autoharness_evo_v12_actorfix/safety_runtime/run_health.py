@@ -1,0 +1,4 @@
+
+
+class RunUnhealthy(RuntimeError):
+    pass

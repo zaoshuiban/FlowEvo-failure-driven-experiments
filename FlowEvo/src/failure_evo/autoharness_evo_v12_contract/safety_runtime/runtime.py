@@ -1,0 +1,3 @@
+
+
+class BudgetExhausted(RuntimeError):pass

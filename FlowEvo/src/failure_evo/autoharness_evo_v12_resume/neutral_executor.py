@@ -1,0 +1,121 @@
+import json,hashlib,time
+from pathlib import Path
+from .projection import decode,project
+from .operator_schema import validate_topology,project_handoff,default_handoff
+from .execution_session import Session
+from .state import atomic,digest
+TOOLS=[{'type':'function','function':{'name':name,'description':desc,'parameters':{'type':'object','additionalProperties':False,'required':[field],'properties':{field:{'type':'string'}}}}} for name,desc,field in [('bash','Run a shell command in the isolated workspace.','command'),('finish','Submit /workspace/output.xlsx once.','output_path')]]
+class Actor:
+ def __init__(self,transport,episode,public):self.transport=transport;self.episode=episode;self.public=public;self.messages=[];self.index=0
+ def call(self,mode,feedback=None):
+  a=self.transport.accounts;t=a.totals(self.episode);output=min(8192,32000-t['outputs'])
+  if output<=0:raise ValueError('OUTPUT_BUDGET')
+  if not self.messages:self.messages=[{'role':'system','content':'Solve the public workbook task using Bash/Python. The input is /public/input.xlsx. Submit /workspace/output.xlsx. No official grading feedback is available.'},{'role':'user','content':json.dumps(self.public,ensure_ascii=False)}]
+  if feedback is not None:self.messages.append({'role':'user','content':json.dumps(feedback,ensure_ascii=False)})
+  context=list(self.messages)
+  if mode in ('compiled','probe'):context+=[{'role':'user','content':'Return one JSON object with exactly a string field script, containing a complete shell command. '+('This is a read-only probe; do not create workspace outputs.' if mode=='probe' else 'Generate the declared output workbook anew.')}]
+  body={'model':'deepseek-flash','thinking':{'type':'disabled'},'temperature':0,'max_tokens':output,'stream':False,'messages':context}
+  if mode=='direct':body.update(tools=TOOLS,tool_choice='auto')
+  q=self.episode+'_request_'+str(self.index);self.index+=1
+  message=self.transport.request('actor',self.episode,q,body)
+  if mode in ('compiled','probe'):
+   value=decode(message.get('content',''))
+   if not isinstance(value,dict) or set(value)!={'script'} or not isinstance(value['script'],str):raise ValueError('COMPILED_JSON')
+   self.messages.append({'role':'assistant','content':json.dumps(value)});return value
+  calls=message.get('tool_calls');out=[]
+  if not isinstance(calls,list) or not 1<=len(calls)<=8:raise ValueError('TOOL_CALLS_REQUIRED')
+  ids=set()
+  for c in calls:
+   if c.get('type')!='function' or not isinstance(c.get('id'),str) or c['id'] in ids:raise ValueError('TOOL_ID')
+   ids.add(c['id']);f=c['function'];args=decode(f['arguments']);name=f['name'];key={'bash':'command','finish':'output_path'}.get(name)
+   if not key or not isinstance(args,dict) or set(args)!={key} or not isinstance(args[key],str):raise ValueError('TOOL_ARGUMENTS')
+   if name=='finish' and args[key]!='/workspace/output.xlsx':raise ValueError('DECLARED_OUTPUT_ONLY')
+   out.append({'id':c['id'],'name':name,'value':args[key]})
+  if sum(c['name']=='finish' for c in out)>1:raise ValueError('MULTIPLE_FINISH')
+  self.messages.append({'role':'assistant','content':message.get('content'),'tool_calls':calls});return {'calls':out}
+ def tool_feedback(self,call_id,receipt):
+  # Only public workload receipts, never scorer results.
+  self.messages.append({'role':'tool','tool_call_id':call_id,'content':json.dumps({k:receipt[k] for k in ('exit_code','terminal','stdout','stderr','status') if k in receipt},ensure_ascii=False)})
+def execute(config,transport,episode,public,input_path,image,folder,guards,scorer,handoff=None,session_options=None):
+ validate_topology(config)
+ if set(public)-{'public_instruction','public_input_roles','public_output_contract'}:raise ValueError('PUBLIC_META_SCHEMA')
+ a=transport.accounts;actor=Actor(transport,episode,public);events=[];mode=config['mode'];limit=config['max_script_turns'];repairs=0;calls=0;fallback=False;guard_calls=0;score_called=False;feedback=None
+ last_failure=None;last_public_feedback='';last_guard_feedback=None;last_script='';last_artifacts=[]
+ folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
+ result={'state':'INCOMPLETE','official_outcome':'UNVERIFIED'}
+ with Session(image,input_path,folder/'snapshots',**(session_options or {})) as session:
+  session.deadline=time.monotonic()+max(0,a.stage.remaining(episode))
+  if config['max_probe_turns'] and mode=='compiled':
+   action=actor.call('probe');receipt=session.probe(action['script']);events.append({'event':'PROBE','exit_code':receipt['exit_code']})
+   if receipt.get('terminal'):
+    session.recovery();return {'state':'INCOMPLETE','official_outcome':'UNVERIFIED','events':events,'recovery_dispatches':1}
+   feedback=receipt
+  while a.stage.remaining(episode)>=640:
+   failure=None;snapshot=None;stage_exhausted=calls>=limit or (mode=='compiled' and calls>0 and repairs>config['max_repairs'])
+   if stage_exhausted:failure='STAGE_EXHAUSTED'
+   else:
+    try:action=actor.call(mode,feedback)
+    except ValueError as exc:
+     if str(exc) in ('EPISODE_RESERVATION_LIMIT','OUTPUT_BUDGET','SEND_WINDOW_640'):
+      result={'state':'BUDGET_EXHAUSTED','official_outcome':'NOT_SCORED','scoring_status':'NOT_SCORED'};break
+     raise
+    feedback=None
+    if mode=='compiled':
+     last_script=action['script'];session.clear_output();calls+=1;receipt=session.bash(last_script)
+     if receipt.get('terminal'):
+      session.recovery();result={'state':'INCOMPLETE','official_outcome':'UNVERIFIED','recovery_dispatches':1};break
+     if receipt['exit_code']!=0:failure='WORKLOAD_ERROR';feedback=receipt;last_public_feedback=receipt.get('stderr','') or receipt.get('stdout','') or 'Workload exited unsuccessfully.'
+     else:
+      try:snapshot=session.snapshot()
+      except FileNotFoundError:failure='NO_OUTPUT'
+    else:
+     tools=action['calls'];bash_calls=[c for c in tools if c['name']=='bash']
+     if bash_calls:last_script='\n'.join(c['value'] for c in bash_calls)
+     if len(bash_calls)>min(limit-calls,32-session.calls):raise ValueError('STAGE_BASH_LIMIT')
+     failed=False
+     for c in bash_calls:
+      calls+=1;receipt=session.bash(c['value']);actor.tool_feedback(c['id'],receipt)
+      if receipt.get('terminal'):
+       session.recovery();return {'state':'INCOMPLETE','official_outcome':'UNVERIFIED','recovery_dispatches':1,'events':events}
+      if receipt['exit_code']!=0:failed=True;last_public_feedback=receipt.get('stderr','') or receipt.get('stdout','') or 'Workload exited unsuccessfully.'
+     for c in tools:
+      if c['name']=='finish':
+       if failed:actor.tool_feedback(c['id'],{'status':'CANCELLED_BASH_FAILED'})
+       else:
+        try:snapshot=session.snapshot();actor.tool_feedback(c['id'],{'status':'SNAPSHOT_READY'})
+        except FileNotFoundError:failure='NO_OUTPUT';actor.tool_feedback(c['id'],{'status':'NO_OUTPUT'})
+     if failed:failure='WORKLOAD_ERROR'
+     if not snapshot and not failure:continue
+   if snapshot:
+    last_artifacts=[{'role':'candidate','filename':'output.xlsx','sha256':snapshot['candidate_sha']}]
+    if guards:
+     verdict=guards.run_with_budget(snapshot,12-guard_calls,remaining_seconds=a.stage.remaining(episode));guard_calls+=verdict['new_guard_calls']
+    else:verdict={'status':'PASS'}
+    if verdict['status'] not in ('PASS','REJECT'):
+     result={'state':'GUARD_EXECUTION_FAILURE','official_outcome':'NOT_SCORED','scoring_status':'NOT_SCORED'};break
+    if verdict['status']=='PASS':
+     if score_called:raise RuntimeError('SCORE_ONCE')
+     if a.stage.remaining(episode)<10:
+      result={'state':'BUDGET_EXHAUSTED','official_outcome':'NOT_SCORED','scoring_status':'NOT_SCORED'};break
+     score_called=True;approved={**snapshot,'guard_passed':True,'episode':episode};label=scorer.score(approved,remaining_seconds=a.stage.remaining(episode))
+     result={'state':'COMPLETED','official_outcome':label['label'],'candidate_sha':snapshot['candidate_sha'],'scorer_receipt':label};break
+    failure='GUARD_REJECT'
+    last_guard_feedback=verdict.get('public_feedback','Guard rejected the public candidate.');last_public_feedback=last_guard_feedback
+   if failure=='NO_OUTPUT':last_public_feedback='Declared output.xlsx is missing.'
+   if failure!='STAGE_EXHAUSTED':last_failure=failure
+   trigger=last_failure or failure
+   global_ok=a.stage.remaining(episode)>=640 and a.totals(episode)['requests']<32
+   repair=global_ok and calls<limit and (mode=='direct' or repairs<config['max_repairs'])
+   if failure!='STAGE_EXHAUSTED' and repair:
+    repairs+=1;feedback=feedback or default_handoff(trigger,last_public_feedback);events.append({'event':failure,'action':'REPAIR'});continue
+   if global_ok and config['enable_fallback'] and not fallback and (trigger in config['fallback_on'] or 'STAGE_EXHAUSTED'in config['fallback_on']):
+    events.append({'event':trigger,'stage_event':'STAGE_EXHAUSTED','action':'FALLBACK'});fallback=True;mode=config['fallback_mode'];limit=config['max_fallback_turns'];calls=0;repairs=0
+    if config['reset_workspace_on_fallback']:
+     if session.exec(['bash','-lc','find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +']).returncode:raise RuntimeError('WORKSPACE_RESET')
+    feedback=project_handoff(handoff,trigger,last_public_feedback,script=last_script,guard_feedback=last_guard_feedback,artifacts=last_artifacts,reset=config['reset_workspace_on_fallback']) if handoff else default_handoff(trigger,last_public_feedback)
+    # Default does not proactively attach prior scripts/history to new stage.
+    actor.messages=[];continue
+   result={'state':'GUARD_BLOCKED' if failure=='GUARD_REJECT' else 'FAILED','official_outcome':'NOT_SCORED','scoring_status':'NOT_SCORED'};break
+  else:result={'state':'BUDGET_EXHAUSTED','official_outcome':'NOT_SCORED','scoring_status':'NOT_SCORED'}
+ result.update(events=events,usage=a.totals(episode),guard_calls=guard_calls)
+ atomic(folder/'Episode_Result.json',result);return result
